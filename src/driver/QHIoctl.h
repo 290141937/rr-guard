@@ -47,5 +47,17 @@
 // 输出: BOOLEAN (1 字节)
 #define IOCTL_QH_QUERY_PROTECT_STATUS CTL_CODE(QH_IOCTL_TYPE, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+// 数据合并：标记所有已保护卷在"关机最后阶段"把本次会话的重定向写入写回真实磁盘
+// 输入: 无
+// 输出: ULONG (被标记的卷数量)
+// 说明: 本 IOCTL 只打标记, 真正的写回发生在关机(所有文件系统已 flush 之后),
+//       因此用户侧只需要"点合并 -> 重启一次"即可完成
+#define IOCTL_QH_COMMIT_BASELINE CTL_CODE(QH_IOCTL_TYPE, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+// 查询当前所有已保护卷的重定向扇区总数（用于估算合并耗时/是否超限）
+// 输入: 无
+// 输出: ULONG64 (扇区数)
+#define IOCTL_QH_QUERY_MAP_COUNT CTL_CODE(QH_IOCTL_TYPE, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 
 
