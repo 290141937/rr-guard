@@ -123,10 +123,13 @@ jobs:
           Copy-Item $sys.FullName (Join-Path $dist 'SysRestoreDriver.sys') -Force
           Copy-Item 'src\driver\SysRestoreDriver.inf' $dist -Force
 
-          $kitBin = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') -Directory |
-                    Sort-Object Name -Descending | Select-Object -First 1
-          $signtool = Join-Path $kitBin.FullName 'x64\signtool.exe'
-          if (-not (Test-Path $signtool)) { throw 'signtool.exe 不存在' }
+          $kitBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signtool = Get-ChildItem $kitBin -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                      Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe 不存在' }
+          $signtool = $signtool.FullName
+          Write-Host "signtool = $signtool"
 
           $sysPath = Join-Path $dist 'SysRestoreDriver.sys'
           if ($env:LEGACY -eq '1') {
@@ -140,9 +143,11 @@ jobs:
           }
           Write-Host '驱动签名完成'
 
-          $inf2cat = Join-Path $kitBin.FullName 'x86\Inf2Cat.exe'
-          if (Test-Path $inf2cat) {
-            & $inf2cat "/driver:$dist" "/os:$env:OSLIST"
+          $inf2cat = Get-ChildItem $kitBin -Recurse -Filter 'Inf2Cat.exe' -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -match '\\x86\\Inf2Cat\.exe$' } |
+                     Select-Object -First 1
+          if ($inf2cat) {
+            & $inf2cat.FullName "/driver:$dist" "/os:$env:OSLIST"
             $cat = Join-Path $dist 'SysRestoreDriver.cat'
             if (Test-Path $cat) {
               & $signtool sign /f 'cert\sign.pfx' /p $env:PFX_PWD /fd sha256 $cat
