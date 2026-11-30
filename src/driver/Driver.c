@@ -54,6 +54,9 @@ VOID QHDeleteFilterDevice(_In_ PDEVICE_OBJECT FilterDeviceObject)
 		DevExt->SectorBitmap = NULL;
 	}
 
+	// 数据合并快照（若用户点了合并但最终没重启，这里兜底释放）
+	QHFreeCommitSnapshot(FilterDeviceObject);
+
 	if (DevExt->OffsetHash)
 	{
 		QHHashDelete(DevExt->OffsetHash);
