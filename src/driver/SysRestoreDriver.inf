@@ -22,7 +22,7 @@ SysRestoreDriver.sys = 1,,
 SysRestoreDriver.sys = 1,,
 
 [DestinationDirs]
-DefaultDestDir = 13
+DefaultDestDir = 12
 
 ; ---------------- AMD64 (Win7 x64 / Win10 / Win11) ----------------
 [DefaultInstall.NTamd64]
@@ -85,7 +85,7 @@ HKLM,SYSTEM\CurrentControlSet\Services\SysRestoreDriver
 [SysRestoreDriver_ServiceInstall]
 DisplayName    = %ServiceName%
 Description    = %ServiceDesc%
-ServiceBinary  = %13%\SysRestoreDriver.sys
+ServiceBinary  = %12%\SysRestoreDriver.sys
 ServiceType    = 1
 StartType      = 0
 ErrorControl   = 1
