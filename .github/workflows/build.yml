@@ -108,6 +108,13 @@ jobs:
           } else {
             Write-Host '跳过: 未找到 .sys 或 dumpbin'
           }
+          if ($sys) {
+            $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($sys.FullName))
+            if ($env:LEGACY -eq '1' -and $ascii -match 'ExAllocatePool2') {
+              throw 'Win7 构建仍引用了 ExAllocatePool2（Win10 2004+ API），拒绝通过'
+            }
+            Write-Host ('ExAllocatePoolWithTag present = ' + ($ascii -match 'ExAllocatePoolWithTag'))
+          }
 
       - name: 签名与打包
         shell: pwsh
