@@ -27,7 +27,7 @@ if not exist "%SRC%" (
 )
 
 echo.
-echo   [1/4] 复制驱动文件到系统目录 ...
+echo   [1/5] 复制驱动文件到系统目录 ...
 copy /y "%SRC%" "%DST%" >nul
 if errorlevel 1 (
   echo   [错误] 复制失败，请确认杀毒软件没有拦截。
@@ -35,7 +35,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo   [2/4] 注册驱动服务 ...
+echo   [2/5] 注册驱动服务 ...
 sc stop %SVC% >nul 2>&1
 sc delete %SVC% >nul 2>&1
 sc create %SVC% type= kernel start= boot error= normal group= "Storage Volume Filters" binPath= System32\drivers\SysRestoreDriver.sys DisplayName= "RRGuard 重启还原驱动" >nul
@@ -45,7 +45,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo   [3/4] 注册为卷过滤驱动（挂到所有磁盘卷）...
+echo   [3/5] 注册为卷过滤驱动（挂到所有磁盘卷）...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$k='HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}'; $v=@(); $p=Get-ItemProperty -Path $k -Name UpperFilters -ErrorAction SilentlyContinue; if($p){ $v=@($p.UpperFilters) }; if($v -notcontains 'SysRestoreDriver'){ $v=@($v)+'SysRestoreDriver'; Set-ItemProperty -Path $k -Name UpperFilters -Value $v -Type MultiString }"
 if errorlevel 1 (
   echo   [错误] 写入卷过滤注册表失败。
@@ -53,7 +53,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo   [4/4] 检查驱动签名 / 测试模式 ...
+echo   [4/5] 检查驱动签名 / 测试模式 ...
 bcdedit /enum {current} | findstr /i "testsigning" | findstr /i "Yes" >nul
 if errorlevel 1 (
   if exist "%~dp0RRCert.cer" (
@@ -68,9 +68,20 @@ if errorlevel 1 (
   )
 )
 
+echo   [5/5] 设置要还原的磁盘 ...
+choice /c YN /m "是否为 C 盘开启还原保护（推荐，重启后立即生效）"
+if errorlevel 2 goto :skip_default
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:SystemDrive '_qh_protect_state.data'; if(-not [IO.File]::Exists($p)){ $b=New-Object byte[] 1048576; $b[0]=1; [IO.File]::WriteAllBytes($p,$b); $f=Get-Item -Force $p; $f.Attributes='Hidden,System' }"
+if errorlevel 1 (
+  echo   [提示] 写入保护状态失败，可稍后在管理界面里设置。
+) else (
+  echo   已设为：C 盘重启后进入还原保护。
+)
+:skip_default
+
 echo.
-echo   安装完成。驱动会在下次重启时加载。
-echo   重启后打开“点我运行.bat”，勾选要保护的磁盘并点“开启保护”。
+echo   安装完成。重启一次后驱动即可加载。
+echo   之后打开“点我运行.bat”（或 重启还原.exe）可管理各磁盘保护状态与数据合并。
 echo.
 choice /c YN /m "现在重启电脑吗"
 if errorlevel 2 goto :done
