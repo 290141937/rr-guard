@@ -1,0 +1,13 @@
+cert/
+dist/
+*.pfx
+*.cer
+*.sys
+*.cat
+*.obj
+*.pdb
+*.log
+x64/
+Win32/
+src/driver/*/Release/
+src/driver/*/Debug/

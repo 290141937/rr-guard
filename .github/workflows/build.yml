@@ -1,0 +1,168 @@
+name: build-drivers
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Win10_11_x64
+            platform: x64
+            target: Windows10
+            oslist: 10_X64
+            legacy: "0"
+          - name: Win7_x64
+            platform: x64
+            target: Windows7
+            oslist: 7_X64
+            legacy: "1"
+          - name: Win7_x86
+            platform: Win32
+            target: Windows7
+            oslist: 7_X86
+            legacy: "1"
+
+    env:
+      PFX_PWD: rrtest2026
+      NAME: ${{ matrix.name }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      OSLIST: ${{ matrix.oslist }}
+      LEGACY: ${{ matrix.legacy }}
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 环境自检
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          Write-Host '--- Visual Studio ---'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) { & $vswhere -latest -property installationPath }
+          Write-Host '--- SDK versions ---'
+          Get-ChildItem (Join-Path $kits 'Include') -Directory | ForEach-Object { $_.Name }
+          Write-Host '--- km headers (kernel mode) ---'
+          Get-ChildItem (Join-Path $kits 'Include') -Directory | ForEach-Object {
+            '{0}  km={1}' -f $_.Name, (Test-Path (Join-Path $_.FullName 'km'))
+          }
+          Write-Host '--- TargetVersion support ---'
+          $f = Join-Path $kits 'build\WindowsDriver.Common.targets'
+          if (Test-Path $f) {
+            Select-String -Path $f -Pattern 'Windows7|Windows10' | Select-Object -First 10 | ForEach-Object { $_.Line.Trim() }
+          } else {
+            Write-Host 'targets file not found'
+          }
+
+      - name: 生成测试签名证书
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path cert | Out-Null
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+            -Subject 'CN=RRGuard Test Signing' `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -KeyExportPolicy Exportable -KeyLength 2048 -HashAlgorithm SHA256 `
+            -NotAfter (Get-Date).AddYears(10)
+          Export-Certificate -Cert $cert -FilePath 'cert\sign.cer' -Type CERT | Out-Null
+          $pwd = ConvertTo-SecureString -String $env:PFX_PWD -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath 'cert\sign.pfx' -Password $pwd | Out-Null
+          Write-Host ("证书指纹: " + $cert.Thumbprint)
+
+      - name: 编译驱动
+        shell: pwsh
+        run: |
+          $msbuild = Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe'
+          if (-not (Test-Path $msbuild)) {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vs = (& $vswhere -latest -property installationPath).Trim()
+            $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
+          }
+          Write-Host "MSBuild = $msbuild"
+          & $msbuild 'src\driver\SysRestoreDriver.vcxproj' /t:Rebuild /nologo /v:normal `
+            '/p:Configuration=Release' "/p:Platform=$env:PLATFORM" "/p:TargetVersion=$env:TARGET" `
+            '/p:EnableInf2cat=false' '/p:EnablePackageValidation=false'
+          if ($LASTEXITCODE -ne 0) { throw "编译失败，退出码 $LASTEXITCODE" }
+
+      - name: 签名与打包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sys = Get-ChildItem -Path 'src\driver' -Recurse -Filter 'SysRestoreDriver.sys' |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $sys) { throw '未找到编译产物 SysRestoreDriver.sys' }
+          Write-Host ("驱动: " + $sys.FullName + "  " + $sys.Length + " 字节")
+
+          $dist = Join-Path 'dist' $env:NAME
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item $sys.FullName (Join-Path $dist 'SysRestoreDriver.sys') -Force
+          Copy-Item 'src\driver\SysRestoreDriver.inf' $dist -Force
+
+          $kitBin = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') -Directory |
+                    Sort-Object Name -Descending | Select-Object -First 1
+          $signtool = Join-Path $kitBin.FullName 'x64\signtool.exe'
+          if (-not (Test-Path $signtool)) { throw 'signtool.exe 不存在' }
+
+          $sysPath = Join-Path $dist 'SysRestoreDriver.sys'
+          if ($env:LEGACY -eq '1') {
+            & $signtool sign /f 'cert\sign.pfx' /p $env:PFX_PWD /fd sha1 $sysPath
+            if ($LASTEXITCODE -ne 0) { throw 'SHA1 签名失败' }
+            & $signtool sign /f 'cert\sign.pfx' /p $env:PFX_PWD /fd sha256 /as $sysPath
+            if ($LASTEXITCODE -ne 0) { throw 'SHA256 附加签名失败' }
+          } else {
+            & $signtool sign /f 'cert\sign.pfx' /p $env:PFX_PWD /fd sha256 $sysPath
+            if ($LASTEXITCODE -ne 0) { throw '签名失败' }
+          }
+          Write-Host '驱动签名完成'
+
+          $inf2cat = Join-Path $kitBin.FullName 'x86\Inf2Cat.exe'
+          if (Test-Path $inf2cat) {
+            & $inf2cat "/driver:$dist" "/os:$env:OSLIST"
+            $cat = Join-Path $dist 'SysRestoreDriver.cat'
+            if (Test-Path $cat) {
+              & $signtool sign /f 'cert\sign.pfx' /p $env:PFX_PWD /fd sha256 $cat
+              Write-Host '.cat 已生成并签名'
+            } else {
+              Write-Host '[提示] Inf2Cat 未生成 .cat，跳过（sc create 安装不依赖它）'
+            }
+          }
+
+          Copy-Item 'cert\sign.cer' (Join-Path $dist 'RRCert.cer') -Force
+          Copy-Item 'src\manager\RRManager.ps1' $dist -Force
+          foreach ($f in @('安装驱动.cmd','卸载驱动.cmd','开启测试签名.cmd','点我运行.bat')) {
+            Copy-Item (Join-Path 'install' $f) $dist -Force
+          }
+          if (Test-Path 'docs\使用说明.txt') { Copy-Item 'docs\使用说明.txt' $dist -Force }
+
+          if ($env:TARGET -eq 'Windows10') {
+            $line1 = '适用系统：Windows 10 / Windows 11 64 位'
+          } elseif ($env:PLATFORM -eq 'x64') {
+            $line1 = '适用系统：Windows 7 64 位'
+          } else {
+            $line1 = '适用系统：Windows 7 32 位'
+          }
+          $ver = @(
+            $line1,
+            ('编译时间：' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')),
+            ('目标版本：' + $env:TARGET + ' / ' + $env:PLATFORM),
+            '默认管理密码：67335945',
+            '签名方式：自签名测试证书（需开启测试签名模式）'
+          )
+          [IO.File]::WriteAllLines((Join-Path $dist '版本.txt'), $ver, [Text.Encoding]::GetEncoding(936))
+
+          Write-Host '--- 打包内容 ---'
+          Get-ChildItem $dist | ForEach-Object { '{0,10}  {1}' -f $_.Length, $_.Name }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 30

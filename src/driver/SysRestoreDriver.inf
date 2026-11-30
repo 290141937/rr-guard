@@ -1,0 +1,96 @@
+; ============================================================
+; RRGuard volume filter driver - INF
+; Based on qhencoder/SysRestoreDriver (Apache-2.0)
+; Supports Win7 x86/x64 and Win10/11 x64
+; ============================================================
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Volume
+ClassGuid   = {71a27cdd-812a-11d0-bec7-08002be2092f}
+Provider    = %ProviderName%
+DriverVer   = 11/29/2026,1.0.0.1
+CatalogFile = SysRestoreDriver.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles.amd64]
+SysRestoreDriver.sys = 1,,
+
+[SourceDisksFiles.x86]
+SysRestoreDriver.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+; ---------------- AMD64 (Win7 x64 / Win10 / Win11) ----------------
+[DefaultInstall.NTamd64]
+CopyFiles = SysRestoreDriver_CopyFiles
+AddReg    = SysRestoreDriver_AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = SysRestoreDriver,, SysRestoreDriver_ServiceInstall
+
+[DefaultInstall.NTamd64.Filters]
+AddFilter = SysRestoreDriver,, SysRestoreDriver_FilterInstall
+
+[DefaultUninstall.NTamd64]
+DelFiles = SysRestoreDriver_CopyFiles
+DelReg   = SysRestoreDriver_DelReg
+
+[DefaultUninstall.NTamd64.Services]
+DelService = SysRestoreDriver,0x00000002
+
+[DefaultUninstall.NTamd64.Filters]
+DelFilter = SysRestoreDriver,, SysRestoreDriver_FilterInstall
+
+; ---------------- x86 (Win7 32-bit) ----------------
+[DefaultInstall.NTx86]
+CopyFiles = SysRestoreDriver_CopyFiles
+AddReg    = SysRestoreDriver_AddReg
+
+[DefaultInstall.NTx86.Services]
+AddService = SysRestoreDriver,, SysRestoreDriver_ServiceInstall
+
+[DefaultInstall.NTx86.Filters]
+AddFilter = SysRestoreDriver,, SysRestoreDriver_FilterInstall
+
+[DefaultUninstall.NTx86]
+DelFiles = SysRestoreDriver_CopyFiles
+DelReg   = SysRestoreDriver_DelReg
+
+[DefaultUninstall.NTx86.Services]
+DelService = SysRestoreDriver,0x00000002
+
+[DefaultUninstall.NTx86.Filters]
+DelFilter = SysRestoreDriver,, SysRestoreDriver_FilterInstall
+
+; ---------------- common sections ----------------
+[SysRestoreDriver_FilterInstall]
+FilterLevel    = 0x00000100
+FilterType     = Upper
+FilterClass    = Volume
+
+[SysRestoreDriver_CopyFiles]
+SysRestoreDriver.sys,,,0x00000002
+
+[SysRestoreDriver_AddReg]
+
+[SysRestoreDriver_DelReg]
+HKLM,SYSTEM\CurrentControlSet\Services\SysRestoreDriver
+
+[SysRestoreDriver_ServiceInstall]
+DisplayName    = %ServiceName%
+Description    = %ServiceDesc%
+ServiceBinary  = %12%\SysRestoreDriver.sys
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 1
+LoadOrderGroup = "Storage Volume Filters"
+
+[Strings]
+ProviderName = "XuHui.Jiang"
+DiskName     = "SysRestoreDriver Installation Disk"
+ServiceName  = "SysRestoreDriver"
+ServiceDesc  = "RRGuard Volume Filter Driver - reboot restore"

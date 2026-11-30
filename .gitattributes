@@ -1,0 +1,8 @@
+* -text
+*.cmd -text
+*.bat -text
+*.ps1 -text
+*.txt -text
+*.c -text
+*.h -text
+*.inf -text
