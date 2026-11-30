@@ -159,11 +159,25 @@ typedef struct _QH_DEVICE_EXTENSION
 	// 数据合并: 用户点击"数据合并"后置 1, 关机最后阶段把本次会话的重定向写入
 	// 合并回真实磁盘, 使下次开机时磁盘内容即为新的还原基线 (只需重启一次)
 	volatile LONG CommitOnShutdown;
+
+	// 数据合并: 点击合并时(运行期, PASSIVE_LEVEL)提前快照下来的映射表(非分页)。
+	// 关机最后阶段只按这张表做读写, 避免在分页已关闭时调用可分页的 RTL 例程。
+	PVOID CommitItems;                  // PQH_COMMIT_ITEM[]
+	PVOID CommitTargets;                // UINT64[]（目标扇区集合，用于二分判断链头）
+	PVOID CommitBuffer;                 // 单扇区读回缓冲
+	ULONG CommitCount;
+	ULONG CommitBufferSize;
 }QH_DEVICE_EXTENSION, *PQH_DEVICE_EXTENSION;
 
 // 数据合并 (基线提交)
 // 在关机最后阶段 (所有文件系统已 flush) 调用, 把该卷所有重定向扇区写回原始位置
 NTSTATUS QHCommitVolume(_In_ PDEVICE_OBJECT DeviceObject);
+
+// 运行期快照映射表 (PASSIVE_LEVEL 调用), 成功后返回 STATUS_SUCCESS
+NTSTATUS QHPrepareCommit(_In_ PDEVICE_OBJECT DeviceObject);
+
+// 释放快照
+VOID QHFreeCommitSnapshot(_In_ PDEVICE_OBJECT DeviceObject);
 
 // 对所有标记了 CommitOnShutdown 的保护卷执行提交
 VOID QHCommitAllVolumes(VOID);
