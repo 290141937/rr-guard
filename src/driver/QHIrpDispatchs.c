@@ -3,6 +3,9 @@
 #include "QHBitmap.h"
 #include <ntddvol.h>
 
+// 通讯 IOCTL 里一次最多处理的卷数量（普通教室电脑不会超过几个）
+#define QH_IOCTL_MAX_VOLUMES 32
+
 // 构建扇区级位图并填充 ProtectRanges
 // 由 QHInitializeVolumeProtection 在确认要激活保护后调用
 //
@@ -595,8 +598,9 @@ NTSTATUS QHIrpDispatchWrite(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 // ============================================================================
 // 卷保护初始化
 // 新方案: 完全去掉注册表/自定义扇区, 改为读取卷根目录的保护状态文件
-//   文件存在 + 首字节 = 1 -> 用户开启了保护, 激活
-//   文件存在 + 首字节 = 0 -> 用户已关闭保护, 跳过
+	//   文件存在 + 首字节 = 1 -> 用户开启了保护, 激活
+	//   文件存在 + 首字节 = 2 -> 保护中且刚做过数据合并, 同样激活
+	//   文件存在 + 首字节 = 0 -> 用户已关闭保护, 跳过
 //   文件不存在            -> 此卷未配置保护, 跳过
 // 文件 _qh_protect_state.data 由 UI 在开启保护时创建, 由 ProtectRanges 保护
 // 其写入不被重定向, 故 UI 关闭保护时对它的写入会直通真实磁盘, 重启后生效
@@ -619,10 +623,11 @@ static NTSTATUS QHInitializeVolumeProtection(
 	//    同样此时 Initialized=FALSE, ZwReadFile 经下层设备直读真实磁盘
 	INT32 state = QHReadProtectStateFromFile(DevExt->PhysicalDeviceObject);
 
-	if (state != 1)
+	if (state != 1 && state != 2)
 	{
 		// 0  = 用户已关闭保护
 		// -1 = 文件不存在/读取失败 -> 此卷未配置保护
+		// 2  = 保护中(数据合并后的状态标记, 与 1 等效, 不能当成关闭)
 		return STATUS_SUCCESS;
 	}
 
@@ -883,10 +888,13 @@ NTSTATUS QHIrpDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
 			return QHCompleteIrp(Irp, STATUS_SUCCESS, sizeof(BOOLEAN));
 		}
 
-		case IOCTL_QH_COMMIT_BASELINE:	// 数据合并：标记关机时提交
+		case IOCTL_QH_COMMIT_BASELINE:	// 数据合并：快照映射 + 标记关机时提交
 		{
 			PQH_DRIVER_EXTENSION DriverExt;
+			PDEVICE_OBJECT Vols[QH_IOCTL_MAX_VOLUMES];
+			ULONG VolCount = 0;
 			ULONG Flagged = 0;
+			ULONG k;
 			KIRQL OldIrql;
 			PLIST_ENTRY Entry;
 
@@ -895,23 +903,34 @@ NTSTATUS QHIrpDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
 				return QHCompleteIrp(Irp, STATUS_BUFFER_TOO_SMALL, 0);
 			}
 
+			// 先在自旋锁内快速收集设备对象，随后在 PASSIVE_LEVEL 做快照
+			// （快照会分配非分页内存并访问 RTL 通用表，不能在自旋锁/DISPATCH_LEVEL 下做）
 			DriverExt = IoGetDriverObjectExtension(g_DriverObject, &g_DriverObject);
 			if (DriverExt)
 			{
 				KeAcquireSpinLock(&DriverExt->DeviceObjectListLock, &OldIrql);
 				Entry = DriverExt->DeviceObjectListHead.Flink;
-				while (Entry != &DriverExt->DeviceObjectListHead)
+				while (Entry != &DriverExt->DeviceObjectListHead && VolCount < QH_IOCTL_MAX_VOLUMES)
 				{
 					PQH_DEVICE_LIST_NODE Node = CONTAINING_RECORD(Entry, QH_DEVICE_LIST_NODE, Entry);
-					PQH_DEVICE_EXTENSION VolExt = (PQH_DEVICE_EXTENSION)Node->DeviceObject->DeviceExtension;
-					if (VolExt->Initialized)
+					if (Node->DeviceObject)
+						Vols[VolCount++] = Node->DeviceObject;
+					Entry = Entry->Flink;
+				}
+				KeReleaseSpinLock(&DriverExt->DeviceObjectListLock, OldIrql);
+			}
+
+			for (k = 0; k < VolCount; k++)
+			{
+				PQH_DEVICE_EXTENSION VolExt = (PQH_DEVICE_EXTENSION)Vols[k]->DeviceExtension;
+				if (VolExt && VolExt->Initialized)
+				{
+					if (NT_SUCCESS(QHPrepareCommit(Vols[k])))
 					{
 						InterlockedExchange(&VolExt->CommitOnShutdown, 1);
 						Flagged++;
 					}
-					Entry = Entry->Flink;
 				}
-				KeReleaseSpinLock(&DriverExt->DeviceObjectListLock, OldIrql);
 			}
 
 			*(PULONG)Irp->AssociatedIrp.SystemBuffer = Flagged;
@@ -921,7 +940,10 @@ NTSTATUS QHIrpDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
 		case IOCTL_QH_QUERY_MAP_COUNT:	// 查询重定向扇区总数（估算合并耗时）
 		{
 			PQH_DRIVER_EXTENSION DriverExt;
+			PDEVICE_OBJECT Vols[QH_IOCTL_MAX_VOLUMES];
+			ULONG VolCount = 0;
 			UINT64 Total = 0;
+			ULONG k;
 			KIRQL OldIrql;
 			PLIST_ENTRY Entry;
 
@@ -935,17 +957,23 @@ NTSTATUS QHIrpDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
 			{
 				KeAcquireSpinLock(&DriverExt->DeviceObjectListLock, &OldIrql);
 				Entry = DriverExt->DeviceObjectListHead.Flink;
-				while (Entry != &DriverExt->DeviceObjectListHead)
+				while (Entry != &DriverExt->DeviceObjectListHead && VolCount < QH_IOCTL_MAX_VOLUMES)
 				{
 					PQH_DEVICE_LIST_NODE Node = CONTAINING_RECORD(Entry, QH_DEVICE_LIST_NODE, Entry);
-					PQH_DEVICE_EXTENSION VolExt = (PQH_DEVICE_EXTENSION)Node->DeviceObject->DeviceExtension;
-					if (VolExt->Initialized && VolExt->OffsetHash)
-					{
-						Total += (UINT64)RtlNumberGenericTableElements(&VolExt->OffsetHash->Table);
-					}
+					if (Node->DeviceObject)
+						Vols[VolCount++] = Node->DeviceObject;
 					Entry = Entry->Flink;
 				}
 				KeReleaseSpinLock(&DriverExt->DeviceObjectListLock, OldIrql);
+			}
+
+			for (k = 0; k < VolCount; k++)
+			{
+				PQH_DEVICE_EXTENSION VolExt = (PQH_DEVICE_EXTENSION)Vols[k]->DeviceExtension;
+				if (VolExt && VolExt->Initialized && VolExt->OffsetHash)
+				{
+					Total += (UINT64)RtlNumberGenericTableElements(&VolExt->OffsetHash->Table);
+				}
 			}
 
 			*(PUINT64)Irp->AssociatedIrp.SystemBuffer = Total;
