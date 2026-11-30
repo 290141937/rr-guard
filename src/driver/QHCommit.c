@@ -6,15 +6,15 @@
  * 原理：
  *   保护期间，对已占用扇区的写入被重定向到空闲扇区，映射记录在
  *   OffsetHash（原始扇区 -> 目标扇区）中。用户点"数据合并"后，管理端
- *   调 IOCTL_QH_COMMIT_BASELINE 给各保护卷打标记，然后重启。关机时
- *   所有文件系统已经 flush/卸载，本驱动在"最后机会关机回调"里把每个
- *   重定向扇区的内容写回它的原始位置，于是磁盘上的内容就等于本次
- *   会话的逻辑视图，下次开机即为新的还原基线。
+ *   调 IOCTL_QH_COMMIT_BASELINE，驱动在运行期把当前映射快照到非分页内存，
+ *   然后重启。关机最后阶段（所有文件系统已 flush/卸载）驱动按快照把每个
+ *   重定向扇区的内容写回原始位置，于是磁盘内容就等于本次会话的逻辑视图，
+ *   下次开机即为新的还原基线。
  *
- * 为什么必须在"最后机会"阶段做：
- *   此时没有新的文件写入、没有缓存脏页，磁盘内容已定稿，直接按扇区
- *   写回不会与运行中的文件系统打架。常规 IRP_MJ_SHUTDOWN 阶段文件系统
- *   还没 flush，不能用。
+ * 为什么分两段（快照 + 关机写回）：
+ *   1. 快照在运行期(PASSIVE_LEVEL)做，可以放心调用 RTL 通用表等例程；
+ *   2. 关机最后阶段分页已关闭，不能访问分页内存/可分页代码，也不能分配内存，
+ *      所以那时只做纯扇区读写（所有内存都在快照阶段预分配、全部非分页）。
  *
  * 链式重定向（易错点）：
  *   假设 K -> T 表示"逻辑扇区 K 的内容存放在物理扇区 T"。之后 NTFS 又
@@ -25,8 +25,7 @@
  *   K 会读到已经被覆盖成"逻辑 T 内容"的物理 T，数据就串了。
  *   由于一个物理扇区最多只会被分配给一个逻辑扇区（分配时标记占用），
  *   这张图是一组互不相交的链：每条链只有一个"头"（不是任何人的目标），
- *   沿链头向后走即为正确顺序。本文件先把映射收集到数组里排序，再按链
- *   逐个前向写回。
+ *   沿链头向后走即为正确顺序。本文件先把映射排序，再按链逐个前向写回。
  */
 
 #include "QHEngineDefs.h"
@@ -169,18 +168,49 @@ static BOOLEAN QHContainsU64(_In_ PUINT64 A, _In_ ULONG Count, _In_ UINT64 Key)
 	return FALSE;
 }
 
-// ---- 单卷提交 ----
+// ---- 快照 ----
 
-NTSTATUS QHCommitVolume(_In_ PDEVICE_OBJECT DeviceObject)
+VOID QHFreeCommitSnapshot(_In_ PDEVICE_OBJECT DeviceObject)
 {
 	PQH_DEVICE_EXTENSION DevExt;
-	NTSTATUS Status = STATUS_SUCCESS;
-	ULONG BytesPerSector;
+
+	if (!DeviceObject)
+		return;
+	DevExt = (PQH_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+	if (!DevExt)
+		return;
+
+	if (DevExt->CommitItems)
+	{
+		qhfree(DevExt->CommitItems);
+		DevExt->CommitItems = NULL;
+	}
+	if (DevExt->CommitTargets)
+	{
+		qhfree(DevExt->CommitTargets);
+		DevExt->CommitTargets = NULL;
+	}
+	if (DevExt->CommitBuffer)
+	{
+		qhfree(DevExt->CommitBuffer);
+		DevExt->CommitBuffer = NULL;
+	}
+	DevExt->CommitCount = 0;
+	DevExt->CommitBufferSize = 0;
+}
+
+// 在运行期(PASSIVE_LEVEL)把当前映射表复制到非分页内存。
+// 之后即使映射表继续变化也不影响这份快照：已存在的映射 K->T 的目标扇区 T
+// 始终是 K 的最新内容；快照之后才出现的新映射不会合并（保持原有的还原行为）。
+NTSTATUS QHPrepareCommit(_In_ PDEVICE_OBJECT DeviceObject)
+{
+	PQH_DEVICE_EXTENSION DevExt;
 	ULONG Count;
-	ULONG i;
+	ULONG i = 0;
+	ULONG BytesPerSector;
 	PQH_COMMIT_ITEM Items = NULL;
 	PUINT64 Targets = NULL;
-	PUCHAR Buffer = NULL;
+	PVOID Buffer = NULL;
 	PVOID RestartKey;
 	PQH_REDIRECT_PAIR Element;
 
@@ -191,57 +221,94 @@ NTSTATUS QHCommitVolume(_In_ PDEVICE_OBJECT DeviceObject)
 	if (!DevExt || !DevExt->Initialized || !DevExt->OffsetHash || !DevExt->SectorBitmap)
 		return STATUS_INVALID_DEVICE_STATE;
 
-	Count = RtlNumberGenericTableElements(&DevExt->OffsetHash->Table);
-	if (Count == 0)
-		return STATUS_SUCCESS;
-	if (Count > QH_COMMIT_MAX_ITEMS)
-		return STATUS_INSUFFICIENT_RESOURCES;
-
 	BytesPerSector = DevExt->NtfsBootSector.BPB.BytesPerSector;
 	if (BytesPerSector == 0)
 		return STATUS_INVALID_DEVICE_STATE;
 
-	Items = (PQH_COMMIT_ITEM)qhalloc((SIZE_T)Count * sizeof(QH_COMMIT_ITEM));
-	if (!Items)
+	Count = (ULONG)RtlNumberGenericTableElements(&DevExt->OffsetHash->Table);
+	if (Count > QH_COMMIT_MAX_ITEMS)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
-	Targets = (PUINT64)qhalloc((SIZE_T)Count * sizeof(UINT64));
-	Buffer = (PUCHAR)qhalloc(BytesPerSector);
-	if (!Targets || !Buffer)
+	if (Count > 0)
 	{
-		Status = STATUS_INSUFFICIENT_RESOURCES;
-		goto Exit;
+		Items = (PQH_COMMIT_ITEM)qhalloc((SIZE_T)Count * sizeof(QH_COMMIT_ITEM));
+		Targets = (PUINT64)qhalloc((SIZE_T)Count * sizeof(UINT64));
+		if (!Items || !Targets)
+			goto Fail;
+
+		// 等仍在途的写完成，再枚举，保证快照与映射表一致
+		ExAcquireFastMutex(&DevExt->OffsetHashMutex);
+		RestartKey = NULL;
+		while (i < Count)
+		{
+			Element = (PQH_REDIRECT_PAIR)RtlEnumerateGenericTableWithoutSplaying(
+				&DevExt->OffsetHash->Table, &RestartKey);
+			if (!Element)
+				break;
+
+			Items[i].OrgSector = Element->OrgSectorIndex;
+			Items[i].TargetSector = Element->TargetSectorIndex;
+			Items[i].Done = 0;
+			Targets[i] = Element->TargetSectorIndex;
+			i++;
+		}
+		ExReleaseFastMutex(&DevExt->OffsetHashMutex);
 	}
+
+	Buffer = qhalloc(BytesPerSector);
+	if (!Buffer)
+		goto Fail;
+
+	// 用新快照替换旧快照
+	QHFreeCommitSnapshot(DeviceObject);
+	DevExt->CommitItems = Items;
+	DevExt->CommitTargets = Targets;
+	DevExt->CommitCount = i;
+	DevExt->CommitBuffer = Buffer;
+	DevExt->CommitBufferSize = BytesPerSector;
+	return STATUS_SUCCESS;
+
+Fail:
+	if (Items)
+		qhfree(Items);
+	if (Targets)
+		qhfree(Targets);
+	if (Buffer)
+		qhfree(Buffer);
+	return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+// ---- 关机阶段提交（只做扇区 I/O，不分配内存、不调用可分页例程） ----
+
+NTSTATUS QHCommitVolume(_In_ PDEVICE_OBJECT DeviceObject)
+{
+	PQH_DEVICE_EXTENSION DevExt;
+	NTSTATUS Status = STATUS_SUCCESS;
+	ULONG BytesPerSector;
+	ULONG Count;
+	ULONG i;
+	PQH_COMMIT_ITEM Items;
+	PUINT64 Targets;
+	PUCHAR Buffer;
+
+	if (!DeviceObject)
+		return STATUS_INVALID_PARAMETER;
+
+	DevExt = (PQH_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+	if (!DevExt)
+		return STATUS_INVALID_DEVICE_STATE;
+
+	Items = (PQH_COMMIT_ITEM)DevExt->CommitItems;
+	Targets = (PUINT64)DevExt->CommitTargets;
+	Buffer = (PUCHAR)DevExt->CommitBuffer;
+	Count = DevExt->CommitCount;
+	BytesPerSector = DevExt->CommitBufferSize;
+
+	if (!Items || !Targets || !Buffer || Count == 0 || BytesPerSector == 0)
+		return STATUS_SUCCESS;
 
 	// 停止重定向：此后到达的写直接落原始位置（关机阶段不应再有文件写入）
 	InterlockedExchange8((volatile CHAR*)&DevExt->Initialized, 0);
-
-	// 等待仍在途的写完成（它们可能会改映射表），之后再枚举
-	ExAcquireFastMutex(&DevExt->OffsetHashMutex);
-
-	i = 0;
-	RestartKey = NULL;
-	while (i < Count)
-	{
-		Element = (PQH_REDIRECT_PAIR)RtlEnumerateGenericTableWithoutSplaying(
-			&DevExt->OffsetHash->Table, &RestartKey);
-		if (!Element)
-			break;
-
-		Items[i].OrgSector = Element->OrgSectorIndex;
-		Items[i].TargetSector = Element->TargetSectorIndex;
-		Items[i].Done = 0;
-		Targets[i] = Element->TargetSectorIndex;
-		i++;
-	}
-	Count = i;
-
-	// 映射已快照到本地数组，立即释放互斥体：
-	// 后面逐个扇区做同步磁盘 I/O 会阻塞，不能让 FAST_MUTEX 一直挂在 APC_LEVEL 上
-	ExReleaseFastMutex(&DevExt->OffsetHashMutex);
-
-	if (Count == 0)
-		goto Exit;
 
 	QHSortItems(Items, Count);
 	QHSortU64(Targets, Count);
@@ -295,14 +362,6 @@ NTSTATUS QHCommitVolume(_In_ PDEVICE_OBJECT DeviceObject)
 			break;
 	}
 
-Exit:
-	if (Buffer)
-		qhfree(Buffer);
-	if (Targets)
-		qhfree(Targets);
-	if (Items)
-		qhfree(Items);
-
 	return Status;
 }
 
@@ -330,6 +389,7 @@ VOID QHCommitAllVolumes(VOID)
 			// 每个卷只提交一次
 			InterlockedExchange(&DevExt->CommitOnShutdown, 0);
 			QHCommitVolume(Node->DeviceObject);
+			QHFreeCommitSnapshot(Node->DeviceObject);
 		}
 
 		Entry = Entry->Flink;
