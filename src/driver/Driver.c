@@ -305,6 +305,17 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 	// 过滤设备的初始化主要是在QHBootReinitializationRoutine中初始化
 	// 至于在IRP_MJ_DEVICE_CONTROL中处理IOCTL_VOLUME_ONLINE 主要是因为有可能有想要保护的动态插拔介质(例如U盘)
 	DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = QHIrpDispatchDeviceControl;
+	// 关机最后阶段: 数据合并(基线提交)
+	// 该回调在所有文件系统 flush/卸载之后才会被调用, 此时把重定向写入写回真实磁盘
+	DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = QHIrpDispatchShutdown;
+	// 注册"最后机会"关机回调, 使数据合并只在关机末段执行, 运行期完全不受影响
+	{
+		PQH_DRIVER_EXTENSION ShutdownExt = IoGetDriverObjectExtension(DriverObject, &g_DriverObject);
+		if (ShutdownExt && ShutdownExt->ControlDevice)
+		{
+			IoRegisterLastChanceShutdownNotification(ShutdownExt->ControlDevice);
+		}
+	}
 	// 每当某个卷上线 都会触发此函数
 	DriverObject->DriverExtension->AddDevice = QHAddDevice;
 	// 此回调在文件系统加载后会被执行 正合适初始化过滤设备
