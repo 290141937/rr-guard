@@ -489,7 +489,8 @@ $btnMerge.Add_Click({
         return
     }
 
-    foreach ($r in $prot) { Set-VolStateValue $r 2 }
+    # 状态保持为 1（保护中）；合并由驱动在关机最后阶段完成，无需改动状态文件
+    foreach ($r in $prot) { if ((Get-VolStateRaw $r) -eq 2) { Set-VolStateValue $r 1 } }
     Reboot-Now '重启还原：正在合并数据（写回磁盘，请勿断电）'
 })
 
