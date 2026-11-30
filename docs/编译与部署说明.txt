@@ -4,109 +4,121 @@
 本文档面向“负责编译和部署的技术老师”，教室日常使用请看《使用说明.txt》。
 
 
-【一、为什么需要自己编译】
-本工具的核心是一个 Windows 内核磁盘过滤驱动（SysRestoreDriver.sys），
-它负责拦截对磁盘的写入并重定向，从而实现“重启还原”。
-内核驱动必须用微软的编译工具链生成，不能像普通程序那样直接改。
-源码已随包提供（src\ 目录，基于 qhencoder/SysRestoreDriver，Apache-2.0）。
+【一、为什么需要编译】
+本工具的核心是一个 Windows 内核卷过滤驱动（SysRestoreDriver.sys），
+它拦截对磁盘的写入并重定向，从而实现“重启后还原”。
+内核驱动必须用微软工具链编译，不能像普通程序那样手改。
+源码在 src\ 下（基于开源项目 qhencoder/SysRestoreDriver，Apache-2.0）。
 
 
-【二、编译环境（只需一台电脑准备一次）】
-最低要求：
+【二、编译方式 A：云端自动编译（当前采用，推荐）】
+
+仓库地址：https://github.com/290141937/rr-guard
+每次 push 到 main 分支，GitHub Actions 会自动编译两个版本并产出可下载的压缩包：
+  · Win10_11_x64  →  Windows 10 / 11 64 位
+  · Win7_x64      →  Windows 7 64 位
+
+步骤：
+  1. 打开仓库 → 上方 “Actions” → 选中最新一次运行。
+  2. 运行成功后，在页面底部 “Artifacts” 下载 Win10_11_x64 / Win7_x64。
+  3. 解压得到完整绿色包，直接复制到教室电脑使用。
+
+说明：
+  · 云端会自动生成临时测试证书并给驱动签名；每次构建证书都不同，
+    所以包里的 RRCert.cer 必须和同一包的 .sys 一起使用，不能混用旧包。
+  · .github\workflows\build.yml 定义了编译矩阵与打包步骤，
+    其中会检查 Win7 构建没有引用 ExAllocatePool2（Win10 2004+ 才有）。
+
+
+【三、编译方式 B：本地编译（需要一台开发机）】
+
+环境：
   · Windows 10 / 11 64 位
-  · Visual Studio 2022 生成工具（含“使用 C++ 的桌面开发”）
-  · Windows SDK 10.0.22621（或相近版本）
-  · Windows 驱动开发工具包 WDK 10.0.22621
+  · Visual Studio 2022（含“使用 C++ 的桌面开发”）
+  · Windows SDK 10.0.26100（或相近版本）
+  · WDK 10.0.26100
+  · 必须使用 64 位 MSBuild（32 位会找不到 x86 InfVerif.dll）
 
-一键安装：右键 build\安装编译环境.cmd → 以管理员身份运行。
-（会自动用 winget 安装上述三项，约 5-10 GB、20-40 分钟）
+命令（在仓库根目录执行）：
+  REM Win10/11
+  msbuild src\driver\SysRestoreDriver.vcxproj /t:Rebuild /p:Configuration=Release ^
+    /p:Platform=x64 /p:TargetVersion=Windows10 /p:QHLegacy=0 ^
+    /p:EnableInf2cat=false /p:EnablePackageValidation=false /p:EnableInfVerif=false
 
-手动安装地址：
-  VS 生成工具：https://visualstudio.microsoft.com/zh-hans/downloads/
-  WDK：        https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk
-  （安装 WDK 时会自动带上配套 SDK）
+  REM Win7（用 Win10 目标 + NTDDI 降级兼容，QHLegacy=1 会强制走老 API）
+  msbuild src\driver\SysRestoreDriver.vcxproj /t:Rebuild /p:Configuration=Release ^
+    /p:Platform=x64 /p:TargetVersion=Windows10 /p:QHLegacy=1 ^
+    /p:EnableInf2cat=false /p:EnablePackageValidation=false /p:EnableInfVerif=false
 
-
-【三、编译步骤】
-1) 生成测试证书（第一次编译前做一次）：
-   右键 build\生成测试证书.ps1 → 使用 PowerShell 运行
-   会在 cert\ 下生成 sign.pfx / sign.cer / pwd.txt
-
-2) 编译 Win10 / Win11 版（64 位）：
-   双击 build\编译_Win10_11.cmd
-   输出：dist\Win10_11_x64\
-
-3) 编译 Win7 版（64 位 + 32 位）：
-   双击 build\编译_Win7.cmd
-   输出：dist\Win7_x64\ 和 dist\Win7_x86\
-
-每个输出目录都是可直接复制到教室电脑的完整绿色包，包含：
-  SysRestoreDriver.sys / .inf / .cat
-  RRManager.ps1          管理界面
-  点我运行.bat            启动入口
-  安装驱动.cmd / 卸载驱动.cmd / 开启测试签名.cmd
-  RRCert.cer             测试证书公钥（用于目标机导入）
-  使用说明.txt / 版本.txt
+生成的 SysRestoreDriver.sys 需要签名后才能加载，参见第五节。
 
 
-【四、Win7 编译的特别说明】
-· 编译脚本会向 MSBuild 传 /p:TargetVersion=Windows7，使用 Win7 目标库。
-· 若 WDK 10.0.22621 报“找不到 Windows 7 目标库”，可改用
-  VS2019 + WDK 10.0.19041 编译 Win7 版；源码已做 Win7 兼容处理
-  （不使用 ExAllocatePool2 等 Win10 2004 之后才有的 API）。
-· Win7 64 位加载 SHA-2 签名驱动，需要系统已安装补丁 KB3033929。
-· Win7 默认 PowerShell 为 2.0，管理脚本已按 2.0 语法编写，可直接运行。
+【四、Win7 与 32 位的说明】
+· Win7 版使用 QH_TARGET_WIN7 兼容分支，内存分配用 ExAllocatePoolWithTag，
+  不使用 ExAllocatePool2；CI 会检查二进制里没有 ExAllocatePool2 才通过。
+· Windows 7 32 位：新版 WDK 已移除 32 位内核驱动目标，当前不提供 32 位版本。
+  如确有 32 位 Win7 机器，需要 VS2019 + WDK 10.0.19041 旧工具链单独编译。
+· Win7 64 位加载 SHA-2 签名驱动需要补丁 KB3033929。
+· Win7 默认 PowerShell 为 2.0，管理脚本已按 2.0 语法编写。
 
 
 【五、签名与目标机加载】
-Windows 对内核驱动有强制签名要求：
-  · Win10 / Win11 x64：默认只加载微软签名或 EV 正式签名的驱动。
-  · Win7 x64：同样要求签名，但校验相对宽松。
+Windows 对内核驱动有强制签名要求。两条路：
 
-两条路：
-A. 正式签名（推荐，长期部署）
-   购买 EV 代码签名证书（或走微软硬件开发者门户做 WHQL 签名），
-   把证书放到 cert\sign.pfx + cert\pwd.txt，编译脚本会自动签名。
-   正式签名后，教室电脑无需关闭 Secure Boot，也无需测试模式。
+A. 正式签名（长期部署推荐）
+   购买 EV 代码签名证书或走微软硬件开发者门户做 WHQL 签名，
+   把证书放到 cert\sign.pfx + cert\pwd.txt 后重签名，教室电脑无需测试模式。
 
-B. 测试签名（内部试用）
-   用 build\生成测试证书.ps1 生成的证书签名后，在每台教室电脑上：
-     1) 进入 BIOS 关闭 Secure Boot
-     2) 运行 开启测试签名.cmd（导入证书 + bcdedit /set testsigning on）
-     3) 重启，桌面出现“测试模式”水印
-     4) 再运行 安装驱动.cmd
-   缺点：有桌面水印；Secure Boot 关闭；部分安全软件会提示。
+B. 测试签名（内部试用，当前包即用此方式）
+   包里的“重启还原.exe”或“安装驱动.cmd”会自动：
+     1) 导入 RRCert.cer 到“受信任的根证书颁发机构”和“受信任的发布者”；
+     2) 执行 bcdedit /set testsigning on；
+     3) 注册驱动服务并挂到卷过滤驱动链；
+   前提：BIOS 里关闭 Secure Boot；重启后桌面出现“测试模式”水印属正常。
 
 
 【六、部署到教室电脑】
-1. 确认系统版本，选择对应目录（Win7_x64 / Win7_x86 / Win10_11_x64）。
-2. 把整个目录复制到电脑（如 D:\重启还原\）。
-3. 若为测试签名：先 开启测试签名.cmd → 重启。
-4. 安装驱动.cmd → 重启。
-5. 点我运行.bat → 输密码 67335945 → 勾选 C 盘 → 开启保护 → 重启。
-6. 验证：在桌面新建一个文件 → 重启 → 文件应消失。
+1. 选择对应版本的整个文件夹（Win7_x64 或 Win10_11_x64）。
+2. 复制到电脑任意本地目录（如 D:\重启还原\）。
+3. 双击“重启还原.exe”，允许管理员权限，按提示确认安装。
+4. 安装完成后重启一次，C 盘即进入还原保护。
+5. 验证：在桌面新建文件 → 重启 → 文件应消失。
 
 
-【七、两个版本的差异】
-  项目              Win7_x64 / Win7_x86        Win10_11_x64
-  ----------------  -------------------------  -------------------------
-  编译目标          Windows7                   Windows10
-  适用系统          7 SP1 64位 / 32位          10 / 11 64位
-  内存分配 API      ExAllocatePoolWithTag      ExAllocatePool2
-  签名要求          需 SHA-2 补丁 KB3033929    需 EV/WHQL 或测试签名
-  Secure Boot       无（Win7 无此功能）        测试签名时需关闭
-  管理界面          相同                       相同
+【七、数据合并（1 次重启）的实现要点】
+· 管理界面点“数据合并”时，驱动通过 IOCTL_QH_COMMIT_BASELINE 在运行期
+  把当前“原始扇区→目标扇区”映射快照到非分页内存（并预分配所有缓冲）。
+· 用户确认后重启；在“最后机会关机回调”（IoRegisterLastChanceShutdownNotification，
+  所有文件系统已 flush 之后）里，按下式把目标扇区内容写回原始扇区：
+     逻辑扇区 K 的内容在物理扇区 T  →  读 T，写到 K
+  若 T 又被 NTFS 当成逻辑扇区再次分配（形成链 K→T→W），先处理链头再向后，
+  保证不会读到被覆盖的数据。
+· 写回完成后，磁盘内容就是本次会话的逻辑视图，下次开机即为新基线。
+· 限制：单卷映射超过 1500000 条约 48MB 非分页内存时拒绝合并（界面会提示）。
+  改动特别大（例如整包安装大型软件）时，建议改用“全部关闭→装好→应用设置”的方式。
+· 该阶段只做扇区级读写，不分配内存、不访问分页内存、不做文件 I/O；
+  关机停留时间与改动量成正比，界面会给预估，务必提示用户勿断电。
 
-注：Windows 10 与 Windows 11 内核驱动模型一致，同一个 Win10_11_x64
-    驱动可同时用于两者，无需分开编译。
+
+【八、目录结构】
+  src\driver\        驱动源码（C）
+      QHCommit.c        数据合并（快照 + 关机写回）
+      QHOffsetHash.c    重定向映射表
+      QHBitmap.c        扇区位图、扇区读写
+      Driver.c / QHIrpDispatchs.c
+  src\manager\       管理界面 RRManager.ps1（PowerShell 2.0 兼容）
+  src\launcher\      单文件启动器 RRGuard.cs + app.manifest
+  install\           安装/卸载/测试签名脚本
+  build\             本地编译脚本（云端编译见 .github\workflows\build.yml）
+  docs\              使用说明 / 本文件
+  dist\              编译输出（每个子目录是完整绿色包）
 
 
-【八、风险与建议】
-· 这是内核级软件，写盘出错可能导致蓝屏或数据丢失。请务必：
-  1) 先在一台非关键电脑上测试至少一周；
+【九、风险与建议】
+· 这是内核级软件，写盘出错可能导致蓝屏或数据丢失。务必：
+  1) 先在 1-2 台非关键电脑上测试；
   2) 部署前备份重要数据；
-  3) 保留“安全模式卸载”和“WinPE 删除驱动”两条救援路径；
-  4) 不要在生产环境直接全量铺开。
-· 源码基于开源项目 v0.1，作者明确标注“按现状提供、风险自负”。
-  如用于关键考场，建议优先考虑购买成熟商业产品。
+  3) 保留“安全模式卸载驱动”和“WinPE 删除 .sys + 清 UpperFilters”两条救援路径；
+  4) 不要一次性全量铺开。
+· 源码基于开源项目，按“现状”提供；关键考场建议优先考虑成熟商业产品。
 ========================================================
