@@ -19,12 +19,12 @@ jobs:
             legacy: "0"
           - name: Win7_x64
             platform: x64
-            target: Windows7
+            target: Windows10
             oslist: 7_X64
             legacy: "1"
           - name: Win7_x86
             platform: Win32
-            target: Windows7
+            target: Windows10
             oslist: 7_X86
             legacy: "1"
 
@@ -87,7 +87,8 @@ jobs:
           Write-Host "MSBuild = $msbuild"
           & $msbuild 'src\driver\SysRestoreDriver.vcxproj' /t:Rebuild /nologo /v:normal `
             '/p:Configuration=Release' "/p:Platform=$env:PLATFORM" "/p:TargetVersion=$env:TARGET" `
-            '/p:EnableInf2cat=false' '/p:EnablePackageValidation=false'
+            "/p:QHLegacy=$env:LEGACY" `
+            '/p:EnableInf2cat=false' '/p:EnablePackageValidation=false' '/p:EnableInfVerif=false'
           if ($LASTEXITCODE -ne 0) { throw "编译失败，退出码 $LASTEXITCODE" }
 
       - name: 签名与打包
@@ -140,7 +141,7 @@ jobs:
           }
           if (Test-Path 'docs\使用说明.txt') { Copy-Item 'docs\使用说明.txt' $dist -Force }
 
-          if ($env:TARGET -eq 'Windows10') {
+          if ($env:LEGACY -ne '1') {
             $line1 = '适用系统：Windows 10 / Windows 11 64 位'
           } elseif ($env:PLATFORM -eq 'x64') {
             $line1 = '适用系统：Windows 7 64 位'
