@@ -11,9 +11,73 @@ $Script:DataDir    = Join-Path $env:ProgramData 'RRGuard'
 $Script:ConfigFile = Join-Path $Script:DataDir 'config.ini'
 $Script:ReallyExit = $false
 
+# 驱动控制码（与 QHIoctl.h 对应）
+$Script:IOCTL_QUERY    = 0x80002004
+$Script:IOCTL_COMMIT   = 0x80002008
+$Script:IOCTL_MAPCOUNT = 0x8000200C
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
+
+# 与内核驱动通讯（查询是否在保护 / 触发合并 / 查询改动量）
+$Script:CtlReady = $false
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class QHCtl {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr templ);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, uint inSize, byte[] outBuf, uint outSize, out uint ret, IntPtr ov);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+
+    private const string PATH = "\\\\.\\QHEngineControlDevice";
+
+    private static IntPtr Open() {
+        IntPtr h = CreateFileW(PATH, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) h = CreateFileW(PATH, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        return h;
+    }
+
+    // 返回驱动是否在线：1 保护中 / 0 未保护 / -1 打不开(驱动未加载)
+    public static int QueryStatus() {
+        IntPtr h = Open();
+        if (h == new IntPtr(-1)) return -1;
+        try {
+            byte[] o = new byte[1]; uint r = 0;
+            if (!DeviceIoControl(h, 0x80002004, null, 0, o, 1, out r, IntPtr.Zero)) return -1;
+            return o[0];
+        } finally { CloseHandle(h); }
+    }
+
+    // 重定向扇区总数；-1 表示驱动未加载
+    public static long MapCount() {
+        IntPtr h = Open();
+        if (h == new IntPtr(-1)) return -1;
+        try {
+            byte[] o = new byte[8]; uint r = 0;
+            if (!DeviceIoControl(h, 0x8000200C, null, 0, o, 8, out r, IntPtr.Zero)) return -1;
+            return BitConverter.ToInt64(o, 0);
+        } finally { CloseHandle(h); }
+    }
+
+    // 标记所有保护卷在关机最后阶段提交；返回被标记卷数，-1 表示失败
+    public static int FlagCommit() {
+        IntPtr h = Open();
+        if (h == new IntPtr(-1)) return -1;
+        try {
+            byte[] o = new byte[4]; uint r = 0;
+            if (!DeviceIoControl(h, 0x80002008, null, 0, o, 4, out r, IntPtr.Zero)) return -1;
+            return BitConverter.ToInt32(o, 0);
+        } finally { CloseHandle(h); }
+    }
+}
+'@
+    $Script:CtlReady = $true
+} catch { $Script:CtlReady = $false }
 
 function Test-Admin {
     $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -57,7 +121,6 @@ function Write-Config($h) {
 
 $cfg = Read-Config
 if (-not $cfg.ContainsKey('pwd')) { $cfg['pwd'] = Get-Hash $Script:DefaultPwd; Write-Config $cfg }
-if (-not $cfg.ContainsKey('merge')) { $cfg['merge'] = '0' }
 if (-not $cfg.ContainsKey('vols')) { $cfg['vols'] = 'C:\' }
 
 function Test-Driver {
@@ -66,25 +129,41 @@ function Test-Driver {
     return $true
 }
 
-function Get-VolState([string]$root) {
+function Test-DriverLive {
+    if (-not $Script:CtlReady) { return $false }
+    return ((QHCtl::QueryStatus) -ge 0)
+}
+
+# 0=已关闭 1=保护中 2=保护中(已合并基线) -1=未配置
+function Get-VolStateRaw([string]$root) {
     $p = Join-Path $root $Script:StateFile
-    if (-not [IO.File]::Exists($p)) { return 'None' }
+    if (-not [IO.File]::Exists($p)) { return -1 }
     try {
         $fs = New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         $b = $fs.ReadByte()
         $fs.Close()
-        if ($b -eq 1) { return 'On' }
-        return 'Off'
-    } catch { return 'Unknown' }
+        if ($b -lt 0) { return -1 }
+        return $b
+    } catch { return -2 }
 }
 
-function Set-VolState([string]$root, [bool]$on) {
+function Get-VolState([string]$root) {
+    $b = Get-VolStateRaw $root
+    if ($b -eq 1) { return 'On' }
+    if ($b -eq 2) { return 'On' }
+    if ($b -eq 0) { return 'Off' }
+    if ($b -eq -2) { return 'Unknown' }
+    return 'None'
+}
+
+# 写入保护状态文件首字节（1=开启 0=关闭 2=开启且已合并）
+function Set-VolStateValue([string]$root, [int]$value) {
     $p = Join-Path $root $Script:StateFile
     if ([IO.File]::Exists($p)) {
         try { [IO.File]::SetAttributes($p, [IO.FileAttributes]::Normal) } catch { }
     }
     $buf = New-Object 'byte[]' 1048576
-    if ($on) { $buf[0] = 1 }
+    $buf[0] = [byte]$value
     $fs = New-Object IO.FileStream($p, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
     $fs.Write($buf, 0, $buf.Length)
     $fs.Close()
@@ -215,15 +294,15 @@ function Refresh-List {
 function Update-Status {
     $drv = '未安装'
     if (Test-Driver) { $drv = '已安装' }
-    $c = Read-Config
-    $m = '正常'
-    if ($c['merge'] -eq '1') { $m = '数据合并中（第 2 步待完成）' }
+    if (Test-DriverLive) { $drv = '运行中' }
+    $n = 0
+    foreach ($v in Get-VolList) { if ($v['State'] -eq 'On') { $n++ } }
     $ver = '?'
     try {
         $w = Get-WmiObject Win32_OperatingSystem -ErrorAction Stop
         $ver = $w.Version
     } catch { $ver = [Environment]::OSVersion.Version.ToString() }
-    $Script:StatusLabel.Text = ('系统 Windows {0}    驱动：{1}    状态：{2}' -f $ver, $drv, $m)
+    $Script:StatusLabel.Text = ('系统 Windows {0}    驱动：{1}    保护中：{2} 个磁盘' -f $ver, $drv, $n)
 }
 
 $form = New-Object Windows.Forms.Form
@@ -242,7 +321,7 @@ $tip = New-Object Windows.Forms.Label
 $tip.Location = New-Object Drawing.Point(16, 38)
 $tip.Size = New-Object Drawing.Size(720, 20)
 $tip.ForeColor = [Drawing.Color]::DimGray
-$tip.Text = '勾选要保护的磁盘（仅 NTFS）。开启/关闭保护后需要重启才生效。'
+$tip.Text = '勾选要还原的磁盘（仅 NTFS），点【应用设置】后重启一次生效。'
 $form.Controls.Add($tip)
 
 $Script:LV = New-Object Windows.Forms.ListView
@@ -261,23 +340,23 @@ $Script:LV.Columns.Add('当前状态', 110) | Out-Null
 $Script:LV.Columns.Add('说明', 160) | Out-Null
 $form.Controls.Add($Script:LV)
 
-$btnOn = New-Object Windows.Forms.Button
-$btnOn.Text = '开启保护'
-$btnOn.Location = New-Object Drawing.Point(16, 410)
-$btnOn.Size = New-Object Drawing.Size(110, 32)
-$form.Controls.Add($btnOn)
-
-$btnOff = New-Object Windows.Forms.Button
-$btnOff.Text = '关闭保护'
-$btnOff.Location = New-Object Drawing.Point(134, 410)
-$btnOff.Size = New-Object Drawing.Size(110, 32)
-$form.Controls.Add($btnOff)
+$btnApply = New-Object Windows.Forms.Button
+$btnApply.Text = '应用设置'
+$btnApply.Location = New-Object Drawing.Point(16, 410)
+$btnApply.Size = New-Object Drawing.Size(110, 32)
+$form.Controls.Add($btnApply)
 
 $btnMerge = New-Object Windows.Forms.Button
 $btnMerge.Text = '数据合并'
-$btnMerge.Location = New-Object Drawing.Point(252, 410)
+$btnMerge.Location = New-Object Drawing.Point(134, 410)
 $btnMerge.Size = New-Object Drawing.Size(110, 32)
 $form.Controls.Add($btnMerge)
+
+$btnOffAll = New-Object Windows.Forms.Button
+$btnOffAll.Text = '全部关闭'
+$btnOffAll.Location = New-Object Drawing.Point(252, 410)
+$btnOffAll.Size = New-Object Drawing.Size(110, 32)
+$form.Controls.Add($btnOffAll)
 
 $btnPwd = New-Object Windows.Forms.Button
 $btnPwd.Text = '修改密码'
@@ -299,15 +378,16 @@ $form.Controls.Add($btnRef)
 
 $hint = New-Object Windows.Forms.Label
 $hint.Location = New-Object Drawing.Point(16, 452)
-$hint.Size = New-Object Drawing.Size(720, 50)
+$hint.Size = New-Object Drawing.Size(720, 56)
 $hint.ForeColor = [Drawing.Color]::DimGray
-$hint.Text = '数据合并：安装新软件或修改系统后，点【数据合并】→重启→完成改动后点【完成合并】→再重启，当前状态即成为新的还原基线。'
+$hint.Text = ('数据合并：在保护状态下装好软件/改好设置后，点【数据合并】→确定，重启一次即把当前状态存为新基线。' + "`r`n" + '（合并放在关机最后阶段完成，重启时会多停留一会儿，请勿断电。）')
 $form.Controls.Add($hint)
 
-$btnOn.Add_Click({
+# 应用设置：勾选=保护，取消勾选=关闭该盘，只重启一次
+$btnApply.Add_Click({
     if (-not (Confirm-Pwd)) { return }
     if (-not (Test-Driver)) {
-        [Windows.Forms.MessageBox]::Show('驱动未安装或未生效。请先点【安装/修复驱动】，重启后再开启保护。', '提示', 'OK', 'Warning') | Out-Null
+        [Windows.Forms.MessageBox]::Show('驱动未安装。请先点【安装/修复驱动】安装，重启后再回来设置。', '提示', 'OK', 'Warning') | Out-Null
         return
     }
     $sel = @()
@@ -318,59 +398,118 @@ $btnOn.Add_Click({
         }
     }
     if ($sel.Count -eq 0) {
-        [Windows.Forms.MessageBox]::Show('请至少勾选一个 NTFS 磁盘。', '提示', 'OK', 'Warning') | Out-Null
+        [Windows.Forms.MessageBox]::Show('请至少勾选一个 NTFS 磁盘。若要全部取消保护，请点【全部关闭】。', '提示', 'OK', 'Warning') | Out-Null
         return
     }
-    $m = '将对以下磁盘开启重启还原：' + ($sel -join '、') + "`r`n`r`n重启后，这些磁盘上的改动会在下次重启时全部消失。`r`n现在保存并重启吗？"
-    if (-not (Ask $m '开启保护')) { return }
+
+    $turnOn = @()
+    $turnOff = @()
     foreach ($it in $Script:LV.Items) {
-        if ($sel -contains $it.Tag) { Set-VolState $it.Tag $true }
-        elseif ((Get-VolState $it.Tag) -ne 'None') { Set-VolState $it.Tag $false }
+        $root = $it.Tag
+        $cur = Get-VolStateRaw $root
+        $want = $false
+        if ($sel -contains $root) { $want = $true }
+        if ($want) {
+            if ($cur -ne 1 -and $cur -ne 2) { $turnOn += $root }
+        } else {
+            if ($cur -eq 1 -or $cur -eq 2) { $turnOff += $root }
+        }
     }
+
+    if ($turnOn.Count -eq 0 -and $turnOff.Count -eq 0) {
+        [Windows.Forms.MessageBox]::Show('设置没有变化，无需重启。', '提示', 'OK', 'Information') | Out-Null
+        return
+    }
+
+    $m = '本次设置：' + "`r`n"
+    if ($turnOn.Count -gt 0)  { $m += ('  开启还原：' + ($turnOn -join '、') + "`r`n") }
+    if ($turnOff.Count -gt 0) { $m += ('  关闭还原：' + ($turnOff -join '、') + "`r`n") }
+    $m += "`r`n重启一次后生效。现在保存并重启吗？"
+    if (-not (Ask $m '应用设置')) { return }
+
+    foreach ($r in $turnOn)  { Set-VolStateValue $r 1 }
+    foreach ($r in $turnOff) { Set-VolStateValue $r 0 }
+
     $c = Read-Config
     $c['vols'] = ($sel -join ';')
     Write-Config $c
-    Reboot-Now '重启还原：正在开启保护'
+    Reboot-Now '重启还原：正在应用磁盘设置'
 })
 
-$btnOff.Add_Click({
-    if (-not (Confirm-Pwd)) { return }
-    $m = '将关闭所有磁盘的重启还原，重启后所有改动都会永久保存。确定吗？'
-    if (-not (Ask $m '关闭保护')) { return }
-    foreach ($it in $Script:LV.Items) {
-        if ((Get-VolState $it.Tag) -ne 'None') { Set-VolState $it.Tag $false }
-    }
-    $c = Read-Config
-    $c['merge'] = '0'
-    Write-Config $c
-    Reboot-Now '重启还原：正在关闭保护'
-})
-
+# 数据合并：一次重启完成（关机最后阶段写回真实磁盘）
 $btnMerge.Add_Click({
     if (-not (Confirm-Pwd)) { return }
-    $c = Read-Config
-    if ($c['merge'] -ne '1') {
-        $m = "数据合并 第 1 步（共 2 步）：`r`n`r`n现在会临时关闭还原并重启。重启后系统处于未保护状态，请安装新软件或修改系统；完成后打开本工具点【完成合并】，会再重启一次，把当前状态保存为新的还原基线。`r`n`r`n继续？"
-        if (-not (Ask $m '数据合并')) { return }
-        foreach ($it in $Script:LV.Items) {
-            if ((Get-VolState $it.Tag) -ne 'None') { Set-VolState $it.Tag $false }
-        }
-        $c['merge'] = '1'
-        Write-Config $c
-        Reboot-Now '重启还原：数据合并第 1 步'
-    } else {
-        $m = "数据合并 第 2 步（共 2 步）：`r`n`r`n将把当前系统状态保存为新的还原基线，然后重新开启还原并重启。`r`n`r`n继续？"
-        if (-not (Ask $m '完成合并')) { return }
-        $saved = @()
-        if ($c.ContainsKey('vols')) { $saved = $c['vols'].Split(';') }
-        foreach ($it in $Script:LV.Items) {
-            if ($saved -contains $it.Tag) { Set-VolState $it.Tag $true }
-            elseif ((Get-VolState $it.Tag) -ne 'None') { Set-VolState $it.Tag $false }
-        }
-        $c['merge'] = '0'
-        Write-Config $c
-        Reboot-Now '重启还原：数据合并完成'
+    if (-not (Test-DriverLive)) {
+        [Windows.Forms.MessageBox]::Show('驱动未运行。请先安装驱动并重启，确认界面显示“驱动：运行中”后再使用数据合并。', '提示', 'OK', 'Warning') | Out-Null
+        return
     }
+    $prot = @()
+    foreach ($it in $Script:LV.Items) {
+        if ((Get-VolState $it.Tag) -eq 'On') { $prot += $it.Tag }
+    }
+    if ($prot.Count -eq 0) {
+        [Windows.Forms.MessageBox]::Show('当前没有已开启还原的磁盘，无需数据合并。', '提示', 'OK', 'Information') | Out-Null
+        return
+    }
+
+    $cnt = 0
+    try { $cnt = [long](QHCtl::MapCount) } catch { $cnt = -1 }
+    if ($cnt -lt 0) {
+        [Windows.Forms.MessageBox]::Show('无法与驱动通讯（可能驱动版本过旧或未加载）。请重新安装驱动并重启后再试。', '数据合并', 'OK', 'Warning') | Out-Null
+        return
+    }
+    if ($cnt -eq 0) {
+        [Windows.Forms.MessageBox]::Show('本次开机后磁盘没有产生改动，无需合并。', '提示', 'OK', 'Information') | Out-Null
+        return
+    }
+    if ($cnt -gt 1500000) {
+        [Windows.Forms.MessageBox]::Show(('本次改动量过大（约 {0} 个扇区），超出安全合并上限。' -f $cnt) + "`r`n`r`n请先用【应用设置】临时关闭还原并把需要的改动保存好，再重新开启。", '数据合并', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    $note = ''
+    if ($cnt -gt 0) {
+        $sec = [int]($cnt / 300)
+        if ($sec -lt 10) { $sec = 10 }
+        if ($sec -gt 900) { $sec = 900 }
+        $note = ('预计重启时会额外停留约 {0} 秒用于写回数据。' -f $sec)
+    }
+
+    $m = '数据合并：' + "`r`n`r`n" +
+         '将把当前所有改动保存为新的还原基线，涉及磁盘：' + ($prot -join '、') + "`r`n`r`n" +
+         $note + "`r`n" +
+         '合并期间请勿断电。确定后立即重启，只需重启一次。' + "`r`n`r`n" +
+         '继续吗？'
+    if (-not (Ask $m '数据合并')) { return }
+
+    $flagged = -1
+    try { $flagged = [int](QHCtl::FlagCommit) } catch { $flagged = -1 }
+    if ($flagged -le 0) {
+        [Windows.Forms.MessageBox]::Show('通知驱动失败（可能驱动版本过旧）。请重新安装新驱动后再试。', '数据合并', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    foreach ($r in $prot) { Set-VolStateValue $r 2 }
+    Reboot-Now '重启还原：正在合并数据（写回磁盘，请勿断电）'
+})
+
+# 全部关闭
+$btnOffAll.Add_Click({
+    if (-not (Confirm-Pwd)) { return }
+    $any = $false
+    foreach ($it in $Script:LV.Items) {
+        if ((Get-VolState $it.Tag) -eq 'On') { $any = $true }
+    }
+    if (-not $any) {
+        [Windows.Forms.MessageBox]::Show('当前没有已开启还原的磁盘。', '提示', 'OK', 'Information') | Out-Null
+        return
+    }
+    $m = '将关闭所有磁盘的还原，重启一次后生效。关闭后所有改动都会永久保存。确定吗？'
+    if (-not (Ask $m '关闭全部')) { return }
+    foreach ($it in $Script:LV.Items) {
+        if ((Get-VolState $it.Tag) -eq 'On') { Set-VolStateValue $it.Tag 0 }
+    }
+    Reboot-Now '重启还原：正在关闭所有保护'
 })
 
 $btnPwd.Add_Click({
@@ -441,12 +580,6 @@ $form.Add_FormClosing({
 $form.Add_Shown({
     Ensure-Autostart
     Refresh-List
-    $c = Read-Config
-    if ($c['merge'] -eq '1') {
-        $btnMerge.Text = '完成合并'
-        $btnMerge.BackColor = [Drawing.Color]::Gold
-        [Windows.Forms.MessageBox]::Show("检测到上次【数据合并】只完成了第 1 步。`r`n`r`n请先安装/配置好软件，然后点【完成合并】再重启一次。", '数据合并', 'OK', 'Information') | Out-Null
-    }
     if ($Tray) { $form.Hide() }
 })
 
