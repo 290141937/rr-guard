@@ -155,4 +155,18 @@ typedef struct _QH_DEVICE_EXTENSION
 	LONG IoWorkItemQueued;              // 原子标志，防止重复调度工作项
 	KEVENT WorkItemFinished;
 	volatile LONG PagingPathCount;
+
+	// 数据合并: 用户点击"数据合并"后置 1, 关机最后阶段把本次会话的重定向写入
+	// 合并回真实磁盘, 使下次开机时磁盘内容即为新的还原基线 (只需重启一次)
+	volatile LONG CommitOnShutdown;
 }QH_DEVICE_EXTENSION, *PQH_DEVICE_EXTENSION;
+
+// 数据合并 (基线提交)
+// 在关机最后阶段 (所有文件系统已 flush) 调用, 把该卷所有重定向扇区写回原始位置
+NTSTATUS QHCommitVolume(_In_ PDEVICE_OBJECT DeviceObject);
+
+// 对所有标记了 CommitOnShutdown 的保护卷执行提交
+VOID QHCommitAllVolumes(VOID);
+
+// IRP_MJ_SHUTDOWN 处理 (挂在通讯设备上做最后机会提交)
+NTSTATUS QHIrpDispatchShutdown(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp);
