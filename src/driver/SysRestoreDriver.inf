@@ -22,7 +22,7 @@ SysRestoreDriver.sys = 1,,
 SysRestoreDriver.sys = 1,,
 
 [DestinationDirs]
-DefaultDestDir = 12
+DefaultDestDir = 13
 
 ; ---------------- AMD64 (Win7 x64 / Win10 / Win11) ----------------
 [DefaultInstall.NTamd64]
@@ -36,6 +36,7 @@ AddService = SysRestoreDriver,, SysRestoreDriver_ServiceInstall
 AddFilter = SysRestoreDriver,, SysRestoreDriver_FilterInstall
 
 [DefaultUninstall.NTamd64]
+LegacyUninstall = 1
 DelFiles = SysRestoreDriver_CopyFiles
 DelReg   = SysRestoreDriver_DelReg
 
@@ -57,6 +58,7 @@ AddService = SysRestoreDriver,, SysRestoreDriver_ServiceInstall
 AddFilter = SysRestoreDriver,, SysRestoreDriver_FilterInstall
 
 [DefaultUninstall.NTx86]
+LegacyUninstall = 1
 DelFiles = SysRestoreDriver_CopyFiles
 DelReg   = SysRestoreDriver_DelReg
 
@@ -83,7 +85,7 @@ HKLM,SYSTEM\CurrentControlSet\Services\SysRestoreDriver
 [SysRestoreDriver_ServiceInstall]
 DisplayName    = %ServiceName%
 Description    = %ServiceDesc%
-ServiceBinary  = %12%\SysRestoreDriver.sys
+ServiceBinary  = %13%\SysRestoreDriver.sys
 ServiceType    = 1
 StartType      = 0
 ErrorControl   = 1
