@@ -190,6 +190,45 @@ jobs:
           Write-Host '--- 打包内容 ---'
           Get-ChildItem $dist | ForEach-Object { '{0,10}  {1}' -f $_.Length, $_.Name }
 
+      - name: 生成单文件启动器（重启还原.exe）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path 'dist' $env:NAME
+          $res = 'build\launcher_res'
+          New-Item -ItemType Directory -Force -Path $res | Out-Null
+          Copy-Item (Join-Path $dist 'SysRestoreDriver.sys') (Join-Path $res 'driver.sys')   -Force
+          Copy-Item (Join-Path $dist 'RRCert.cer')         (Join-Path $res 'cert.cer')     -Force
+          Copy-Item (Join-Path $dist 'RRManager.ps1')      (Join-Path $res 'manager.ps1')  -Force
+          Copy-Item (Join-Path $dist '安装驱动.cmd')        (Join-Path $res 'install.cmd')  -Force
+          Copy-Item (Join-Path $dist '卸载驱动.cmd')        (Join-Path $res 'uninstall.cmd')-Force
+          Copy-Item (Join-Path $dist '开启测试签名.cmd')     (Join-Path $res 'testsign.cmd') -Force
+          Copy-Item (Join-Path $dist '点我运行.bat')        (Join-Path $res 'run.bat')      -Force
+          Copy-Item (Join-Path $dist '使用说明.txt')        (Join-Path $res 'readme.txt')   -Force
+
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { throw "找不到 csc.exe: $csc" }
+          $out = Join-Path $dist '重启还原.exe'
+          $cscArgs = @(
+            '/nologo', '/target:winexe', '/platform:anycpu', '/codepage:65001', '/optimize+',
+            "/out:$out",
+            '/win32manifest:src\launcher\app.manifest',
+            '/r:System.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Security.dll',
+            "/resource:$res\driver.sys,driver.sys",
+            "/resource:$res\cert.cer,cert.cer",
+            "/resource:$res\manager.ps1,manager.ps1",
+            "/resource:$res\install.cmd,install.cmd",
+            "/resource:$res\uninstall.cmd,uninstall.cmd",
+            "/resource:$res\testsign.cmd,testsign.cmd",
+            "/resource:$res\run.bat,run.bat",
+            "/resource:$res\readme.txt,readme.txt",
+            'src\launcher\RRGuard.cs'
+          )
+          & $csc $cscArgs
+          if ($LASTEXITCODE -ne 0) { throw "启动器编译失败，退出码 $LASTEXITCODE" }
+          if (-not (Test-Path $out)) { throw '未生成 重启还原.exe' }
+          Write-Host ('重启还原.exe = ' + (Get-Item $out).Length + ' 字节')
+
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
