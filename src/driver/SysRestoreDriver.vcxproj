@@ -78,6 +78,7 @@
       <PreprocessorDefinitions Condition="'$(QHLegacy)'=='1'">_WIN32_WINNT=0x0601;NTDDI_VERSION=0x06010000;QH_TARGET_WIN7=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <PreprocessorDefinitions Condition="'$(QHLegacy)'!='1'">_WIN32_WINNT=0x0601;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <DisableSpecificWarnings Condition="'$(QHLegacy)'=='1'">4996;%(DisableSpecificWarnings)</DisableSpecificWarnings>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -88,6 +89,7 @@
       <PreprocessorDefinitions Condition="'$(QHLegacy)'=='1'">_WIN32_WINNT=0x0601;NTDDI_VERSION=0x06010000;QH_TARGET_WIN7=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <PreprocessorDefinitions Condition="'$(QHLegacy)'!='1'">_WIN32_WINNT=0x0601;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <DisableSpecificWarnings Condition="'$(QHLegacy)'=='1'">4996;%(DisableSpecificWarnings)</DisableSpecificWarnings>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
