@@ -883,6 +883,75 @@ NTSTATUS QHIrpDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
 			return QHCompleteIrp(Irp, STATUS_SUCCESS, sizeof(BOOLEAN));
 		}
 
+		case IOCTL_QH_COMMIT_BASELINE:	// 数据合并：标记关机时提交
+		{
+			PQH_DRIVER_EXTENSION DriverExt;
+			ULONG Flagged = 0;
+			KIRQL OldIrql;
+			PLIST_ENTRY Entry;
+
+			if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
+			{
+				return QHCompleteIrp(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+			}
+
+			DriverExt = IoGetDriverObjectExtension(g_DriverObject, &g_DriverObject);
+			if (DriverExt)
+			{
+				KeAcquireSpinLock(&DriverExt->DeviceObjectListLock, &OldIrql);
+				Entry = DriverExt->DeviceObjectListHead.Flink;
+				while (Entry != &DriverExt->DeviceObjectListHead)
+				{
+					PQH_DEVICE_LIST_NODE Node = CONTAINING_RECORD(Entry, QH_DEVICE_LIST_NODE, Entry);
+					PQH_DEVICE_EXTENSION VolExt = (PQH_DEVICE_EXTENSION)Node->DeviceObject->DeviceExtension;
+					if (VolExt->Initialized)
+					{
+						InterlockedExchange(&VolExt->CommitOnShutdown, 1);
+						Flagged++;
+					}
+					Entry = Entry->Flink;
+				}
+				KeReleaseSpinLock(&DriverExt->DeviceObjectListLock, OldIrql);
+			}
+
+			*(PULONG)Irp->AssociatedIrp.SystemBuffer = Flagged;
+			return QHCompleteIrp(Irp, STATUS_SUCCESS, sizeof(ULONG));
+		}
+
+		case IOCTL_QH_QUERY_MAP_COUNT:	// 查询重定向扇区总数（估算合并耗时）
+		{
+			PQH_DRIVER_EXTENSION DriverExt;
+			UINT64 Total = 0;
+			KIRQL OldIrql;
+			PLIST_ENTRY Entry;
+
+			if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(UINT64))
+			{
+				return QHCompleteIrp(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+			}
+
+			DriverExt = IoGetDriverObjectExtension(g_DriverObject, &g_DriverObject);
+			if (DriverExt)
+			{
+				KeAcquireSpinLock(&DriverExt->DeviceObjectListLock, &OldIrql);
+				Entry = DriverExt->DeviceObjectListHead.Flink;
+				while (Entry != &DriverExt->DeviceObjectListHead)
+				{
+					PQH_DEVICE_LIST_NODE Node = CONTAINING_RECORD(Entry, QH_DEVICE_LIST_NODE, Entry);
+					PQH_DEVICE_EXTENSION VolExt = (PQH_DEVICE_EXTENSION)Node->DeviceObject->DeviceExtension;
+					if (VolExt->Initialized && VolExt->OffsetHash)
+					{
+						Total += (UINT64)RtlNumberGenericTableElements(&VolExt->OffsetHash->Table);
+					}
+					Entry = Entry->Flink;
+				}
+				KeReleaseSpinLock(&DriverExt->DeviceObjectListLock, OldIrql);
+			}
+
+			*(PUINT64)Irp->AssociatedIrp.SystemBuffer = Total;
+			return QHCompleteIrp(Irp, STATUS_SUCCESS, sizeof(UINT64));
+		}
+
 		default:
 			break;
 		}
