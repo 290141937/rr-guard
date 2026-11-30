@@ -57,7 +57,7 @@ static __forceinline PVOID QHAllocZeroPool(SIZE_T Size, ULONG Tag)
 	return p;
 }
 
-#if (NTDDI_VERSION >= NTDDI_WIN10_VB)
+#if (NTDDI_VERSION >= NTDDI_WIN10_VB) && !defined(QH_TARGET_WIN7)
 #ifdef QH_ALLOCATE_NO_TAG
 #define qhalloc(size) ExAllocatePool2(POOL_FLAG_NON_PAGED, size, 'NTAG')
 #define qhalloc2(size) ExAllocatePool2(POOL_FLAG_PAGED, size, 'NTAG')
