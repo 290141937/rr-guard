@@ -98,6 +98,7 @@
   <ItemGroup>
     <ClCompile Include="Driver.c" />
     <ClCompile Include="QHBitmap.c" />
+    <ClCompile Include="QHCommit.c" />
     <ClCompile Include="QHIrpDispatchs.c" />
     <ClCompile Include="QHOffsetHash.c" />
   </ItemGroup>
