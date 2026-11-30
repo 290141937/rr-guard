@@ -22,11 +22,13 @@ jobs:
             target: Windows10
             oslist: 7_X64
             legacy: "1"
-          - name: Win7_x86
-            platform: Win32
-            target: Windows10
-            oslist: 7_X86
-            legacy: "1"
+          # Win7_x86 暂不构建: WDK 10.0.26100 已移除 32 位内核驱动目标，
+          # 需要 VS2019 + WDK 10.0.19041 旧工具链单独编译（见 docs/编译与部署说明.txt）
+          # - name: Win7_x86
+          #   platform: Win32
+          #   target: Windows10
+          #   oslist: 7_X86
+          #   legacy: "1"
 
     env:
       PFX_PWD: rrtest2026
@@ -78,11 +80,11 @@ jobs:
       - name: 编译驱动
         shell: pwsh
         run: |
-          $msbuild = Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe'
+          $msbuild = Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\amd64\MSBuild.exe'
           if (-not (Test-Path $msbuild)) {
             $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
             $vs = (& $vswhere -latest -property installationPath).Trim()
-            $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
+            $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
           }
           Write-Host "MSBuild = $msbuild"
           & $msbuild 'src\driver\SysRestoreDriver.vcxproj' /t:Rebuild /nologo /v:normal `
@@ -90,6 +92,22 @@ jobs:
             "/p:QHLegacy=$env:LEGACY" `
             '/p:EnableInf2cat=false' '/p:EnablePackageValidation=false' '/p:EnableInfVerif=false'
           if ($LASTEXITCODE -ne 0) { throw "编译失败，退出码 $LASTEXITCODE" }
+
+      - name: 检查驱动导入表
+        shell: pwsh
+        run: |
+          $sys = Get-ChildItem -Path 'src\driver' -Recurse -Filter 'SysRestoreDriver.sys' |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $dumpbin = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+          if ($sys -and $dumpbin) {
+            Write-Host '--- 文件头 ---'
+            & $dumpbin.FullName /headers $sys.FullName | Select-String 'machine \(' | ForEach-Object { $_.Line.Trim() }
+            Write-Host '--- 导入函数 ---'
+            & $dumpbin.FullName /imports $sys.FullName | Out-String -Width 200
+          } else {
+            Write-Host '跳过: 未找到 .sys 或 dumpbin'
+          }
 
       - name: 签名与打包
         shell: pwsh
